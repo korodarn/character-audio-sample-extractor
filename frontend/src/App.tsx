@@ -33,7 +33,7 @@ export default function App() {
   const [activeVideo, setActiveVideo] = createSignal<ProcessVideoResponse | null>(null);
   const [exportResult, setExportResult] = createSignal<ExportResponse | null>(null);
 
-  const [similarityThreshold, setSimilarityThreshold] = createSignal(0.83);
+  const [similarityThreshold, setSimilarityThreshold] = createSignal(0.48);
   const [audioSource, setAudioSource] = createSignal<'vocals' | 'original'>('vocals');
   const [mergeTargets, setMergeTargets] = createSignal<Record<number, number>>({});
 
@@ -156,12 +156,22 @@ export default function App() {
   }
 
   const presetValues = createMemo(() => {
+    const presets = activeVideo()?.scan.similarity_presets;
+    if (presets) return presets;
     const backend = activeVideo()?.scan.embedding_backend;
     if (backend === 'dsp') {
       return { loose: 0.75, balanced: 0.85, strict: 0.92 };
     }
-    return { loose: 0.78, balanced: 0.83, strict: 0.88 };
+    if (backend === 'wavlm') {
+      return { loose: 0.78, balanced: 0.83, strict: 0.88 };
+    }
+    return { loose: 0.40, balanced: 0.48, strict: 0.56 };
   });
+
+  const sliderBounds = createMemo(() => ({
+    min: activeVideo()?.scan.slider_min ?? 0.25,
+    max: activeVideo()?.scan.slider_max ?? 0.75,
+  }));
 
   async function handleRecluster(thresholdOverride?: number) {
     const video = activeVideo();
@@ -492,6 +502,9 @@ export default function App() {
                   <Show when={video().scan.has_vocals}>
                     <span class="badge badge-success">Vocals isolated (Demucs)</span>
                   </Show>
+                  <Show when={video().scan.embedding_backend === 'wespeaker'}>
+                    <span class="badge badge-accent">WeSpeaker voiceprints</span>
+                  </Show>
                   <Show when={video().scan.embedding_backend === 'wavlm'}>
                     <span class="badge badge-accent">WavLM voiceprints</span>
                   </Show>
@@ -548,8 +561,8 @@ export default function App() {
                 <input
                   class="sensitivity-slider"
                   type="range"
-                  min="0.70"
-                  max="0.92"
+                  min={sliderBounds().min}
+                  max={sliderBounds().max}
                   step="0.01"
                   value={similarityThreshold()}
                   disabled={isRegrouping()}

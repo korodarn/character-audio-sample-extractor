@@ -19,11 +19,18 @@ from backend.config import CACHE_DIR, extract_video_id, format_timecode, sanitiz
 ProgressCallback = Callable[[str, str], None]
 
 SIMILARITY_PRESETS: dict[str, dict[str, float]] = {
+    "wespeaker": {"loose": 0.40, "balanced": 0.48, "strict": 0.56},
     "wavlm": {"loose": 0.78, "balanced": 0.83, "strict": 0.88},
     "dsp": {"loose": 0.75, "balanced": 0.85, "strict": 0.92},
 }
 
-DEFAULT_OVERLAP_CONSISTENCY_THRESHOLD = 0.72
+SLIDER_BOUNDS: dict[str, tuple[float, float]] = {
+    "wespeaker": (0.25, 0.75),
+    "wavlm": (0.70, 0.92),
+    "dsp": (0.60, 0.95),
+}
+
+WESPEAKER_OVERLAP_CONSISTENCY_THRESHOLD = 0.22
 
 
 def _run_cmd(cmd: list[str]) -> subprocess.CompletedProcess[str]:
@@ -593,8 +600,9 @@ def _build_scan_result_from_embeddings(
     has_vocals: bool,
     similarity_threshold: float | None = None,
 ) -> dict[str, Any]:
+    presets = SIMILARITY_PRESETS.get(backend_name, SIMILARITY_PRESETS["dsp"])
+    slider_min, slider_max = SLIDER_BOUNDS.get(backend_name, (0.25, 0.75))
     if similarity_threshold is None:
-        presets = SIMILARITY_PRESETS.get(backend_name, SIMILARITY_PRESETS["dsp"])
         similarity_threshold = presets["balanced"]
 
     intervals = [(round(float(s), 2), round(float(e), 2)) for s, e in zip(starts, ends)]
@@ -642,6 +650,9 @@ def _build_scan_result_from_embeddings(
         "embedding_backend": backend_name,
         "has_vocals": has_vocals,
         "similarity_threshold": round(float(similarity_threshold), 3),
+        "similarity_presets": presets,
+        "slider_min": slider_min,
+        "slider_max": slider_max,
         "characters": characters,
         "sections": sections,
         "scanned_at": datetime.now(timezone.utc).isoformat(),
@@ -685,14 +696,14 @@ def scan_audio_for_characters(
             raw_intervals = [(0.0, round(min(total_dur, 10.0), 2))]
 
         if progress_cb:
-            progress_cb("embedding", "Extracting neural voice embeddings (WavLM)...")
-        all_embs, all_consistencies = ml_audio.extract_wavlm_embeddings(samples, sr, raw_intervals)
+            progress_cb("embedding", "Extracting neural voice embeddings (WeSpeaker)...")
+        all_embs, all_consistencies = ml_audio.extract_wespeaker_embeddings(samples, sr, raw_intervals)
 
         # Filter segments with clear multi-speaker overlap while never dropping everything
         keep_indices = [
             i
             for i, ((s, e), cons) in enumerate(zip(raw_intervals, all_consistencies))
-            if not ((e - s) >= 3.2 and cons < DEFAULT_OVERLAP_CONSISTENCY_THRESHOLD)
+            if not ((e - s) >= 3.2 and cons < WESPEAKER_OVERLAP_CONSISTENCY_THRESHOLD)
         ]
         if not keep_indices:
             keep_indices = list(range(len(raw_intervals)))
@@ -700,7 +711,7 @@ def scan_audio_for_characters(
         intervals = [raw_intervals[i] for i in keep_indices]
         embeddings = all_embs[keep_indices]
         consistencies = np.array([all_consistencies[i] for i in keep_indices], dtype=np.float32)
-        backend_name = "wavlm"
+        backend_name = "wespeaker"
         has_vocals = True
     else:
         if progress_cb:

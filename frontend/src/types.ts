@@ -37,6 +37,9 @@ export interface ScanResult {
   embedding_backend?: string;
   has_vocals?: boolean;
   similarity_threshold?: number;
+  similarity_presets?: { loose: number; balanced: number; strict: number };
+  slider_min?: number;
+  slider_max?: number;
   characters: DetectedCharacter[];
   sections: IsolatedSection[];
   scanned_at: string;

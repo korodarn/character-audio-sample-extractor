@@ -11,10 +11,10 @@ import numpy as np
 _MODEL_LOCK = threading.Lock()
 _DEMUCS_MODEL: Any = None
 _SILERO_MODEL: Any = None
-_WAVLM_EXTRACTOR: Any = None
-_WAVLM_MODEL: Any = None
+_WESPEAKER_SESSION: Any = None
 
-WAVLM_MODEL_NAME = "microsoft/wavlm-base-plus-sv"
+WESPEAKER_REPO_ID = "Wespeaker/wespeaker-voxceleb-resnet34-LM"
+WESPEAKER_FILENAME = "voxceleb_resnet34_LM.onnx"
 
 
 def ml_available() -> bool:
@@ -23,10 +23,12 @@ def ml_available() -> bool:
         return False
     try:
         import demucs.pretrained  # noqa: F401
+        import huggingface_hub  # noqa: F401
+        import onnxruntime  # noqa: F401
         import silero_vad  # noqa: F401
         import soundfile  # noqa: F401
         import torch  # noqa: F401
-        import transformers  # noqa: F401
+        import torchaudio.compliance.kaldi  # noqa: F401
 
         return True
     except Exception:
@@ -90,16 +92,22 @@ def _get_silero_model() -> Any:
         return _SILERO_MODEL
 
 
-def _get_wavlm() -> tuple[Any, Any, str]:
-    global _WAVLM_EXTRACTOR, _WAVLM_MODEL
-    device = get_device()
+def _get_wespeaker_session() -> Any:
+    global _WESPEAKER_SESSION
     with _MODEL_LOCK:
-        if _WAVLM_EXTRACTOR is None or _WAVLM_MODEL is None:
-            from transformers import AutoFeatureExtractor, WavLMForXVector
+        if _WESPEAKER_SESSION is None:
+            import onnxruntime as ort
+            from huggingface_hub import hf_hub_download
 
-            _WAVLM_EXTRACTOR = AutoFeatureExtractor.from_pretrained(WAVLM_MODEL_NAME)
-            _WAVLM_MODEL = WavLMForXVector.from_pretrained(WAVLM_MODEL_NAME).to(device).eval()
-        return _WAVLM_EXTRACTOR, _WAVLM_MODEL, device
+            model_path = hf_hub_download(
+                repo_id=WESPEAKER_REPO_ID,
+                filename=WESPEAKER_FILENAME,
+            )
+            _WESPEAKER_SESSION = ort.InferenceSession(
+                model_path,
+                providers=["CPUExecutionProvider"],
+            )
+        return _WESPEAKER_SESSION
 
 
 def separate_vocals(initial_audio: Path, vocals_out: Path, force: bool = False) -> Path:
@@ -120,7 +128,6 @@ def separate_vocals(initial_audio: Path, vocals_out: Path, force: bool = False) 
     wav_tensor = torch.from_numpy(wav_np)  # Keep full tensor on CPU to avoid VRAM OOM on long audio.
 
     with torch.no_grad():
-        # apply_model moves chunks to `device` internally when split=True.
         sources = apply_model(
             model,
             wav_tensor[None],
@@ -179,34 +186,47 @@ def _l2_normalize(mat: np.ndarray) -> np.ndarray:
     return (mat / norms).astype(np.float32)
 
 
-def _embed_batch(waveforms: list[np.ndarray], sr: int, extractor: Any, model: Any, device: str) -> np.ndarray:
+def _compute_kaldi_fbank(seg_16k: np.ndarray, sr: int = 16000) -> np.ndarray:
+    """Compute CMN-normalized 80-bin Kaldi filterbanks matching WeSpeaker's training frontend."""
     import torch
+    import torchaudio.compliance.kaldi as kaldi
 
-    inputs = extractor(
-        waveforms,
-        sampling_rate=sr,
-        padding=True,
-        return_tensors="pt",
+    waveform = torch.from_numpy(seg_16k.astype(np.float32)).unsqueeze(0) * float(1 << 15)
+    feats = kaldi.fbank(
+        waveform,
+        num_mel_bins=80,
+        frame_length=25,
+        frame_shift=10,
+        dither=0.0,
+        sample_frequency=sr,
+        window_type="hamming",
     )
-    inputs = {k: v.to(device) for k, v in inputs.items()}
-    with torch.no_grad():
-        outputs = model(**inputs)
-        embs = outputs.embeddings.detach().cpu().numpy().astype(np.float32)
-    return _l2_normalize(embs)
+    feats = feats - feats.mean(dim=0, keepdim=True)
+    return feats.numpy().astype(np.float32)
 
 
-def extract_wavlm_embeddings(
+def _embed_wespeaker_segment(seg_16k: np.ndarray, sr: int, session: Any) -> np.ndarray:
+    """Run single-utterance WeSpeaker ONNX inference and return an L2-normalized 256-d vector."""
+    if len(seg_16k) < int(0.4 * sr):
+        pad = np.zeros(max(0, int(0.5 * sr) - len(seg_16k)), dtype=np.float32)
+        seg_16k = np.concatenate([seg_16k, pad])
+
+    feats = _compute_kaldi_fbank(seg_16k, sr)
+    input_name = session.get_inputs()[0].name
+    emb = session.run(None, {input_name: feats[None, :, :]})[0][0]
+    return _l2_normalize(np.asarray(emb, dtype=np.float32))
+
+
+def extract_wespeaker_embeddings(
     samples_16k: np.ndarray,
     sr: int,
     intervals: list[tuple[float, float]],
 ) -> tuple[np.ndarray, list[float]]:
-    """Extract L2-normalized WavLM speaker embeddings and intra-segment consistency scores."""
-    import torch
-
+    """Extract L2-normalized WeSpeaker ResNet34-LM embeddings and intra-segment consistency scores."""
     if not intervals:
-        return np.zeros((0, 512), dtype=np.float32), []
+        return np.zeros((0, 256), dtype=np.float32), []
 
-    extractor, model, device = _get_wavlm()
+    session = _get_wespeaker_session()
     embeddings: list[np.ndarray] = []
     consistencies: list[float] = []
 
@@ -220,34 +240,25 @@ def extract_wavlm_embeddings(
         seg = samples_16k[s_idx:e_idx]
         dur = len(seg) / float(sr)
 
-        if len(seg) < int(0.4 * sr):
-            # Pad very short edge clips so WavLM feature extractor succeeds.
-            pad = np.zeros(max(0, int(0.5 * sr) - len(seg)), dtype=np.float32)
-            seg = np.concatenate([seg, pad])
-            emb = _embed_batch([seg], sr, extractor, model, device)[0]
-            embeddings.append(emb)
-            consistencies.append(1.0)
-            continue
-
         if dur <= max_single_sec:
+            emb = _embed_wespeaker_segment(seg, sr, session)
+            embeddings.append(emb)
             if dur >= half_check_min_sec:
                 mid = len(seg) // 2
-                batch = _embed_batch([seg, seg[:mid], seg[mid:]], sr, extractor, model, device)
-                embeddings.append(batch[0])
-                consistencies.append(float(np.dot(batch[1], batch[2])))
+                e1 = _embed_wespeaker_segment(seg[:mid], sr, session)
+                e2 = _embed_wespeaker_segment(seg[mid:], sr, session)
+                consistencies.append(float(np.dot(e1, e2)))
             else:
-                emb = _embed_batch([seg], sr, extractor, model, device)[0]
-                embeddings.append(emb)
                 consistencies.append(1.0)
         else:
             win_len = int(long_win_sec * sr)
             max_start = max(0, len(seg) - win_len)
             n_wins = 4
             starts = np.linspace(0, max_start, num=n_wins, dtype=int)
-            windows = [seg[st : st + win_len] for st in starts]
-            win_embs = _embed_batch(windows, sr, extractor, model, device)
+            win_embs = np.vstack(
+                [_embed_wespeaker_segment(seg[st : st + win_len], sr, session) for st in starts]
+            )
 
-            # Pairwise cosine similarities among the sampled windows.
             sims: list[float] = []
             for i in range(len(win_embs)):
                 for j in range(i + 1, len(win_embs)):
@@ -256,8 +267,5 @@ def extract_wavlm_embeddings(
             mean_emb = _l2_normalize(np.mean(win_embs, axis=0, keepdims=True))[0]
             embeddings.append(mean_emb)
             consistencies.append(consistency)
-
-    if device == "cuda":
-        torch.cuda.empty_cache()
 
     return np.vstack(embeddings).astype(np.float32), consistencies
